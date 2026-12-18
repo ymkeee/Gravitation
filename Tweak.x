@@ -9,6 +9,7 @@ static const void *kOriginalBoundsKey = &kOriginalBoundsKey;
 static __weak SBIconListView *activeGravityList;
 static NSTimeInterval lastShakeTimestamp = 0.0;
 static NSTimeInterval lastAccelerationSpike = 0.0;
+static NSTimeInterval appBecameFrontmostAt = 0.0;
 static CMMotionManager *hardwareShakeDetector = nil;
 
 // Preferences
@@ -87,14 +88,14 @@ static SBIconListView *currentIconList(void) {
     return [controller respondsToSelector:@selector(currentRootIconList)] ? controller.currentRootIconList : nil;
 }
 
+static BOOL isApplicationFrontmost(void) {
+    SpringBoard *springBoard = (SpringBoard *)[UIApplication sharedApplication];
+    return [springBoard respondsToSelector:@selector(_accessibilityFrontMostApplication)] &&
+        [springBoard _accessibilityFrontMostApplication] != nil;
+}
+
 static BOOL isHomeScreenVisible(void) {
-    // 1. If an application is currently frontmost, we are inside an app!
-    SpringBoard *sb = (SpringBoard *)[UIApplication sharedApplication];
-    if ([sb respondsToSelector:@selector(_accessibilityFrontMostApplication)]) {
-        if ([sb _accessibilityFrontMostApplication] != nil) {
-            return NO; // Inside an application, do NOT trigger!
-        }
-    }
+    if (isApplicationFrontmost()) return NO;
 
     // 2. If locked or screen is off, do NOT trigger
     SBLockScreenManager *lockScreenMgr = [%c(SBLockScreenManager) sharedInstance];
@@ -167,7 +168,18 @@ static void handleShakeTrigger(void) {
 
 static void restoreIfHomeScreenChanged(void) {
     SBIconListView *list = activeGravityList;
-    if (list && (!list.window || !isHomeScreenVisible() || list != currentIconList())) {
+    if (!list) return;
+
+    if (list.window && isApplicationFrontmost()) {
+        // Leave the source icon in place while SpringBoard animates into the app.
+        NSTimeInterval now = CACurrentMediaTime();
+        if (appBecameFrontmostAt == 0.0) appBecameFrontmostAt = now;
+        if (now - appBecameFrontmostAt < 0.75) return;
+    } else {
+        appBecameFrontmostAt = 0.0;
+    }
+
+    if (!list.window || !isHomeScreenVisible() || list != currentIconList()) {
         [list gravitation_restoreImmediately];
     }
 }
@@ -342,20 +354,7 @@ static void startHardwareShakeDetector(void) {
 
     // 3. Collision Behavior
     UICollisionBehavior *collision = [[UICollisionBehavior alloc] initWithItems:fallingViews];
-    CGRect collisionBounds = self.bounds;
-    SBHIconManager *manager = homeIconManager();
-    UIView *dock = [manager respondsToSelector:@selector(dockListView)] ? manager.dockListView : nil;
-    if (dock.window && dock.window == self.window && !dock.hidden && dock.alpha >= 0.05) {
-        CGRect dockFrame = [dock convertRect:dock.bounds toView:self];
-        CGFloat floorY = CGRectGetMinY(dockFrame);
-        for (UIView *view in fallingViews) {
-            floorY = MAX(floorY, CGRectGetMaxY(view.frame));
-        }
-        collisionBounds.size.height = MIN(CGRectGetHeight(collisionBounds),
-                                          floorY - CGRectGetMinY(collisionBounds));
-    }
-    [collision addBoundaryWithIdentifier:@"ScreenEdges"
-                                 forPath:[UIBezierPath bezierPathWithRect:collisionBounds]];
+    collision.translatesReferenceBoundsIntoBoundary = YES;
     collision.collisionMode = UICollisionBehaviorModeEverything;
 
     // iPhone 14 Pro Max: Dynamic Island Boundary
@@ -439,6 +438,7 @@ static void startHardwareShakeDetector(void) {
     self.gravityReturnAnimator = nil;
     self.isGravitySimulating = NO;
     activeGravityList = nil;
+    appBecameFrontmostAt = 0.0;
 
     void (^restoreScrolling)(void) = self.gravitation_restoreScrolling;
     self.gravitation_restoreScrolling = nil;
@@ -532,26 +532,6 @@ static void startHardwareShakeDetector(void) {
         self.gravityFingerBehavior = nil;
         return;
     }
-    %orig;
-}
-
-%end
-
-// #pragma mark - Allow Tapping Icons to Open Apps
-
-%hook SBIconView
-
-- (void)_handleTap:(id)arg1 {
-    [activeGravityList gravitation_restoreImmediately];
-    %orig;
-}
-
-%end
-
-%hook SBIconController
-
-- (void)iconWasTapped:(id)arg1 {
-    [activeGravityList gravitation_restoreImmediately];
     %orig;
 }
 
