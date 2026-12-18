@@ -8,6 +8,7 @@ static const void *kOriginalBoundsKey = &kOriginalBoundsKey;
 // Runtime state
 static __weak SBIconListView *activeGravityList;
 static NSTimeInterval lastShakeTimestamp = 0.0;
+static NSTimeInterval lastAccelerationSpike = 0.0;
 static CMMotionManager *hardwareShakeDetector = nil;
 
 // Preferences
@@ -54,6 +55,38 @@ static void loadPreferences(void) {
 
 // #pragma mark - Check if Home Screen is Currently Active
 
+static SBIconController *iconController(void) {
+    return [%c(SBIconController) sharedInstance];
+}
+
+static SBHIconManager *homeIconManager(void) {
+    SBIconController *controller = iconController();
+    return [controller respondsToSelector:@selector(iconManager)] ? controller.iconManager : nil;
+}
+
+static SBIconListView *currentIconList(void) {
+    SBHIconManager *manager = homeIconManager();
+    if ([manager respondsToSelector:@selector(isShowingSpotlightOrLeadingCustomView)] &&
+        manager.isShowingSpotlightOrLeadingCustomView) return nil;
+    if ([manager respondsToSelector:@selector(isEditing)] && manager.isEditing) return nil;
+    if ([manager respondsToSelector:@selector(isOverlayTodayOrLibraryViewVisible)] &&
+        manager.isOverlayTodayOrLibraryViewVisible) return nil;
+    if ([manager respondsToSelector:@selector(isMainDisplayLibraryViewVisible)] &&
+        manager.isMainDisplayLibraryViewVisible) return nil;
+    if ([manager respondsToSelector:@selector(isLibraryViewControllerVisible)] &&
+        manager.isLibraryViewControllerVisible) return nil;
+
+    SBFolderController *folder = [manager respondsToSelector:@selector(openedFolderController)] ?
+        manager.openedFolderController : nil;
+    if (folder) {
+        return [folder respondsToSelector:@selector(currentIconListView)] ? folder.currentIconListView : nil;
+    }
+    if ([manager respondsToSelector:@selector(currentRootIconList)]) return manager.currentRootIconList;
+
+    SBIconController *controller = iconController();
+    return [controller respondsToSelector:@selector(currentRootIconList)] ? controller.currentRootIconList : nil;
+}
+
 static BOOL isHomeScreenVisible(void) {
     // 1. If an application is currently frontmost, we are inside an app!
     SpringBoard *sb = (SpringBoard *)[UIApplication sharedApplication];
@@ -66,6 +99,9 @@ static BOOL isHomeScreenVisible(void) {
     // 2. If locked or screen is off, do NOT trigger
     SBLockScreenManager *lockScreenMgr = [%c(SBLockScreenManager) sharedInstance];
     if (lockScreenMgr) {
+        if ([lockScreenMgr respondsToSelector:@selector(isScreenOn)] && !lockScreenMgr.isScreenOn) {
+            return NO;
+        }
         if ([lockScreenMgr respondsToSelector:@selector(isLockScreenVisible)] && [lockScreenMgr isLockScreenVisible]) {
             return NO;
         }
@@ -76,10 +112,8 @@ static BOOL isHomeScreenVisible(void) {
 
     // 3. If CoverSheet / Notification Center is pulled down, do NOT trigger
     id coverSheet = [%c(SBCoverSheetPresentationManager) sharedInstance];
-    if (coverSheet && [coverSheet respondsToSelector:@selector(hasContentUnderCoverSheet)]) {
-        if ([coverSheet hasContentUnderCoverSheet]) {
-            return NO;
-        }
+    if ([coverSheet respondsToSelector:@selector(isVisible)] && [coverSheet isVisible]) {
+        return NO;
     }
 
     // 4. Verify that the Home Screen window is visible
@@ -103,8 +137,6 @@ static void handleShakeTrigger(void) {
     if (now - lastShakeTimestamp < 0.7) {
         return; // Debounce rapid shakes
     }
-    lastShakeTimestamp = now;
-
     if (!isTweakEnabled) return;
 
     // CRITICAL: Only trigger when ON HOME SCREEN (no app open!)
@@ -118,10 +150,26 @@ static void handleShakeTrigger(void) {
         return;
     }
 
-    // Completely silent - NO vibration, NO haptics!
+    SBIconListView *list = currentIconList();
+    if (!list && !activeGravityList) return;
+    lastShakeTimestamp = now;
+    if (activeGravityList) {
+        if (activeGravityList == list) {
+            [activeGravityList stopGravitySimulation];
+        } else {
+            [activeGravityList gravitation_restoreImmediately];
+        }
+    } else if (list.window && !list.hidden && list.alpha >= 0.05 &&
+               CGRectGetWidth(list.bounds) >= 100 && CGRectGetHeight(list.bounds) >= 100) {
+        [list startGravitySimulation];
+    }
+}
 
-    // Broadcast toggle event to active icon list view
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"GravitationToggleNotification" object:nil];
+static void restoreIfHomeScreenChanged(void) {
+    SBIconListView *list = activeGravityList;
+    if (list && (!list.window || !isHomeScreenVisible() || list != currentIconList())) {
+        [list gravitation_restoreImmediately];
+    }
 }
 
 // #pragma mark - Hardware Accelerometer Shake Detector (CoreMotion Fallback)
@@ -137,19 +185,15 @@ static void startHardwareShakeDetector(void) {
                                                     withHandler:^(CMAccelerometerData * _Nullable data, NSError * _Nullable error) {
             if (error || !data) return;
 
-            // Only evaluate shake if on Home Screen
-            if (!isHomeScreenVisible()) {
-                return;
-            }
+            restoreIfHomeScreenChanged();
+            if (!isTweakEnabled) return;
 
-            double x = data.acceleration.x;
-            double y = data.acceleration.y;
-            double z = data.acceleration.z;
-            double gForce = sqrt(x * x + y * y + z * z);
-
-            // Resting device = 1.0g. Deliberate physical shake produces spikes > 2.2g.
-            if (gForce > 2.2) {
-                handleShakeTrigger();
+            CMAcceleration a = data.acceleration;
+            if (a.x * a.x + a.y * a.y + a.z * a.z > 2.2 * 2.2) {
+                NSTimeInterval now = CACurrentMediaTime();
+                BOOL firstSpike = now - lastAccelerationSpike >= 0.7;
+                lastAccelerationSpike = now;
+                if (firstSpike) handleShakeTrigger();
             }
         }];
     }
@@ -161,7 +205,7 @@ static void startHardwareShakeDetector(void) {
 
 - (void)motionEnded:(UIEventSubtype)motion withEvent:(UIEvent *)event {
     %orig;
-    if (motion == UIEventSubtypeMotionShake || (event && event.type == 1 && event.subtype == 1)) {
+    if (motion == UIEventSubtypeMotionShake && CACurrentMediaTime() - lastAccelerationSpike >= 0.7) {
         handleShakeTrigger();
     }
 }
@@ -189,109 +233,41 @@ static void startHardwareShakeDetector(void) {
 %property (nonatomic, strong) UIFieldBehavior *gravityFingerBehavior;
 %property (nonatomic, strong) CMMotionManager *gravityMotionManager;
 %property (nonatomic, strong) NSMutableArray *gravityFallingViews;
+%property (nonatomic, strong) UIViewPropertyAnimator *gravityReturnAnimator;
+%property (nonatomic, copy) GRVScrollRestoration gravitation_restoreScrolling;
 
-- (void)didMoveToWindow {
+- (void)willMoveToWindow:(UIWindow *)window {
+    if (window != self.window) [self gravitation_restoreImmediately];
     %orig;
-    if (self.window && !objc_getAssociatedObject(self, "gravitation_observed")) {
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(gravitation_handleToggleNotification)
-                                                     name:@"GravitationToggleNotification"
-                                                   object:nil];
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(gravitation_handleRestoreNotification)
-                                                     name:@"GravitationRestoreNotification"
-                                                   object:nil];
-        objc_setAssociatedObject(self, "gravitation_observed", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
 }
 
-- (void)layoutIconsNow {
-    if (self.isGravitySimulating) {
-        return; // Do not disrupt active physics animation
+- (void)willRemoveSubview:(UIView *)view {
+    if (self.isGravitySimulating && objc_getAssociatedObject(view, kOriginalCenterKey)) {
+        [self gravitation_restoreImmediately];
     }
     %orig;
-
-    if (!objc_getAssociatedObject(self, "gravitation_observed")) {
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(gravitation_handleToggleNotification)
-                                                     name:@"GravitationToggleNotification"
-                                                   object:nil];
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(gravitation_handleRestoreNotification)
-                                                     name:@"GravitationRestoreNotification"
-                                                   object:nil];
-        objc_setAssociatedObject(self, "gravitation_observed", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
 }
 
-- (void)layoutSubviews {
-    if (self.isGravitySimulating) {
-        return;
+- (void)setBounds:(CGRect)bounds {
+    if (self.isGravitySimulating && !CGRectEqualToRect(self.bounds, bounds)) {
+        [self gravitation_restoreImmediately];
     }
     %orig;
 }
 
 - (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self name:@"GravitationToggleNotification" object:nil];
-    [[NSNotificationCenter defaultCenter] removeObserver:self name:@"GravitationRestoreNotification" object:nil];
+    [self.gravityMotionManager stopDeviceMotionUpdates];
+    GRVScrollRestoration restoreScrolling = self.gravitation_restoreScrolling;
+    if (restoreScrolling) restoreScrolling();
     %orig;
 }
 
-// Notification handler for shake toggle
-%new
-- (void)gravitation_handleToggleNotification {
-    // If this list view is already simulating gravity, stop it and restore icons
-    if (self.isGravitySimulating) {
-        [self stopGravitySimulation];
-        return;
-    }
-
-    if (activeGravityList) return;
-
-    // Must be in a window and visible
-    if (!self.window || self.hidden || self.alpha < 0.05) {
-        return;
-    }
-
-    // Exclude the Dock (dock remains a solid base)
-    if ([self isKindOfClass:%c(SBDockIconListView)]) {
-        return;
-    }
-
-    // Check if view is currently visible on screen (not an offscreen page)
-    CGRect screenBounds = [UIScreen mainScreen].bounds;
-    CGRect frameInWindow = [self convertRect:self.bounds toView:nil];
-    if (frameInWindow.origin.x < -60 || frameInWindow.origin.x > screenBounds.size.width - 60) {
-        return; // Offscreen page in horizontal scroll view
-    }
-
-    if (self.bounds.size.width < 100 || self.bounds.size.height < 100) {
-        return;
-    }
-
-    // Start gravity on the currently visible page
-    [self startGravitySimulation];
+- (void)layoutIconsNow {
+    if (!self.isGravitySimulating) %orig;
 }
 
-// Handler for when an app is launched (automatically restore icons cleanly)
-%new
-- (void)gravitation_handleRestoreNotification {
-    if (self.isGravitySimulating) {
-        [self stopGravitySimulation];
-    }
-}
-
-// Helper to disable parent page scroll view during gravity
-%new
-- (void)setPageScrollingEnabled:(BOOL)enabled {
-    UIView *parent = self.superview;
-    while (parent != nil) {
-        if ([parent isKindOfClass:[UIScrollView class]]) {
-            ((UIScrollView *)parent).scrollEnabled = enabled;
-            break;
-        }
-        parent = parent.superview;
-    }
+- (void)layoutSubviews {
+    if (!self.isGravitySimulating) %orig;
 }
 
 // #pragma mark - Start Gravity Simulation (Smooth, Fluid Gliding Motion)
@@ -299,6 +275,15 @@ static void startHardwareShakeDetector(void) {
 %new
 - (void)startGravitySimulation {
     if (activeGravityList) return;
+
+    UIScrollView *scrollView = nil;
+    for (UIView *parent = self.superview; parent; parent = parent.superview) {
+        if ([parent isKindOfClass:[UIScrollView class]]) {
+            scrollView = (UIScrollView *)parent;
+            break;
+        }
+    }
+    if (scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating) return;
 
     NSMutableArray<UIView *> *fallingViews = [NSMutableArray array];
     NSMutableArray<UIView *> *obstacleViews = [NSMutableArray array];
@@ -335,7 +320,14 @@ static void startHardwareShakeDetector(void) {
 
     self.isGravitySimulating = YES;
     activeGravityList = self;
-    [self setPageScrollingEnabled:NO];
+    if (scrollView) {
+        BOOL wasEnabled = scrollView.scrollEnabled;
+        __weak UIScrollView *weakScrollView = scrollView;
+        self.gravitation_restoreScrolling = ^{
+            weakScrollView.scrollEnabled = wasEnabled;
+        };
+        scrollView.scrollEnabled = NO;
+    }
     self.gravityFallingViews = fallingViews;
 
     // 1. UIDynamicAnimator
@@ -350,7 +342,20 @@ static void startHardwareShakeDetector(void) {
 
     // 3. Collision Behavior
     UICollisionBehavior *collision = [[UICollisionBehavior alloc] initWithItems:fallingViews];
-    collision.translatesReferenceBoundsIntoBoundary = YES;
+    CGRect collisionBounds = self.bounds;
+    SBHIconManager *manager = homeIconManager();
+    UIView *dock = [manager respondsToSelector:@selector(dockListView)] ? manager.dockListView : nil;
+    if (dock.window && dock.window == self.window && !dock.hidden && dock.alpha >= 0.05) {
+        CGRect dockFrame = [dock convertRect:dock.bounds toView:self];
+        CGFloat floorY = CGRectGetMinY(dockFrame);
+        for (UIView *view in fallingViews) {
+            floorY = MAX(floorY, CGRectGetMaxY(view.frame));
+        }
+        collisionBounds.size.height = MIN(CGRectGetHeight(collisionBounds),
+                                          floorY - CGRectGetMinY(collisionBounds));
+    }
+    [collision addBoundaryWithIdentifier:@"ScreenEdges"
+                                 forPath:[UIBezierPath bezierPathWithRect:collisionBounds]];
     collision.collisionMode = UICollisionBehaviorModeEverything;
 
     // iPhone 14 Pro Max: Dynamic Island Boundary
@@ -386,86 +391,96 @@ static void startHardwareShakeDetector(void) {
     if (mgr.isDeviceMotionAvailable) {
         mgr.deviceMotionUpdateInterval = 1.0 / 60.0;
         __weak typeof(self) weakSelf = self;
+        __weak CMMotionManager *weakManager = mgr;
         [mgr startDeviceMotionUpdatesToQueue:[NSOperationQueue mainQueue]
                                  withHandler:^(CMDeviceMotion * _Nullable motion, NSError * _Nullable error) {
-            if (error || !motion || !weakSelf || !weakSelf.gravityBehavior) return;
+            SBIconListView *list = weakSelf;
+            if (error || !motion || list.gravityMotionManager != weakManager || !list.gravityBehavior) return;
             // Smooth, natural physics vector
             CGFloat gx = motion.gravity.x * 1.2;
             CGFloat gy = -motion.gravity.y * 1.2;
-            weakSelf.gravityBehavior.gravityDirection = CGVectorMake(gx, gy);
+            list.gravityBehavior.gravityDirection = CGVectorMake(gx, gy);
         }];
     }
 }
 
-// #pragma mark - Stop Gravity & Smooth Return
+// #pragma mark - Restore icons
 
 %new
-- (void)stopGravitySimulation {
-    if (!self.gravityFallingViews) return;
-
-    // 1. Stop Motion Updates
-    if (self.gravityMotionManager) {
-        [self.gravityMotionManager stopDeviceMotionUpdates];
-        self.gravityMotionManager = nil;
-    }
-
-    // 2. Remove all physics behaviors
-    if (self.gravityAnimator) {
-        [self.gravityAnimator removeAllBehaviors];
-    }
+- (void)gravitation_stopPhysics {
+    [self.gravityMotionManager stopDeviceMotionUpdates];
+    self.gravityMotionManager = nil;
+    [self.gravityAnimator removeAllBehaviors];
+    self.gravityAnimator = nil;
     self.gravityBehavior = nil;
     self.gravityCollisionBehavior = nil;
     self.gravityItemBehavior = nil;
     self.gravityFingerBehavior = nil;
+}
 
-    NSArray<UIView *> *viewsToRestore = [self.gravityFallingViews copy];
+%new
+- (void)gravitation_restoreGeometry {
+    for (UIView *view in self.gravityFallingViews) {
+        if (view.superview != self) continue;
+        view.transform = [objc_getAssociatedObject(view, kOriginalTransformKey) CGAffineTransformValue];
+        view.bounds = [objc_getAssociatedObject(view, kOriginalBoundsKey) CGRectValue];
+        view.center = [objc_getAssociatedObject(view, kOriginalCenterKey) CGPointValue];
+    }
+}
+
+%new
+- (void)gravitation_finishRestoring {
+    for (UIView *view in self.gravityFallingViews) {
+        objc_setAssociatedObject(view, kOriginalCenterKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, kOriginalTransformKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, kOriginalBoundsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     self.gravityFallingViews = nil;
+    self.gravityReturnAnimator = nil;
+    self.isGravitySimulating = NO;
+    activeGravityList = nil;
 
-    // 3. Smooth, natural spring return animation with pleasant bounce (no jerk at the end)
-    [UIView animateWithDuration:0.85
-                          delay:0.0
-         usingSpringWithDamping:0.76
-          initialSpringVelocity:0.0
-                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        for (UIView *view in viewsToRestore) {
-            NSValue *centerVal = objc_getAssociatedObject(view, kOriginalCenterKey);
-            NSValue *boundsVal = objc_getAssociatedObject(view, kOriginalBoundsKey);
-            NSValue *transformVal = objc_getAssociatedObject(view, kOriginalTransformKey);
-            if (transformVal) {
-                view.transform = [transformVal CGAffineTransformValue];
-            }
-            if (centerVal) {
-                view.center = [centerVal CGPointValue];
-            }
-            if (boundsVal) {
-                view.bounds = [boundsVal CGRectValue];
-            }
-        }
-    } completion:^(BOOL finished) {
-        // Clean up associated memory
-        for (UIView *view in viewsToRestore) {
-            objc_setAssociatedObject(view, kOriginalCenterKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(view, kOriginalTransformKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(view, kOriginalBoundsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
+    void (^restoreScrolling)(void) = self.gravitation_restoreScrolling;
+    self.gravitation_restoreScrolling = nil;
+    if (restoreScrolling) restoreScrolling();
 
-        self.gravityAnimator = nil;
-        self.isGravitySimulating = NO;
-        activeGravityList = nil;
+    [self setNeedsLayout];
+}
 
-        // Restore page scrolling
-        [self setPageScrollingEnabled:YES];
+%new
+- (void)gravitation_restoreImmediately {
+    if (!self.isGravitySimulating) return;
 
-        // Mark layout as clean without forcing an un-animated snap
-        [self setNeedsLayout];
+    [self.gravityReturnAnimator stopAnimation:YES];
+    [self gravitation_stopPhysics];
+    [UIView performWithoutAnimation:^{
+        [self gravitation_restoreGeometry];
     }];
+    [self gravitation_finishRestoring];
+}
+
+%new
+- (void)stopGravitySimulation {
+    if (!self.isGravitySimulating || self.gravityReturnAnimator) return;
+
+    [self gravitation_stopPhysics];
+    __weak SBIconListView *weakList = self;
+    UIViewPropertyAnimator *animator = [[UIViewPropertyAnimator alloc] initWithDuration:0.65
+                                                                          dampingRatio:0.76
+                                                                             animations:^{
+        [weakList gravitation_restoreGeometry];
+    }];
+    [animator addCompletion:^(UIViewAnimatingPosition position) {
+        [weakList gravitation_finishRestoring];
+    }];
+    self.gravityReturnAnimator = animator;
+    [animator startAnimation];
 }
 
 // #pragma mark - Touch & Finger Gravity
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (self.gravityFallingViews && isFingerGravityEnabled) {
+    if (self.gravityAnimator && isFingerGravityEnabled) {
         UITouch *touch = [touches anyObject];
         CGPoint p = [touch locationInView:self];
         if (!self.gravityFingerBehavior) {
@@ -488,7 +503,7 @@ static void startHardwareShakeDetector(void) {
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (self.gravityFallingViews && isFingerGravityEnabled) {
+    if (self.gravityAnimator && isFingerGravityEnabled) {
         UITouch *touch = [touches anyObject];
         CGPoint p = [touch locationInView:self];
         if (self.gravityFingerBehavior) {
@@ -506,14 +521,18 @@ static void startHardwareShakeDetector(void) {
     if (self.gravityFingerBehavior) {
         [self.gravityAnimator removeBehavior:self.gravityFingerBehavior];
         self.gravityFingerBehavior = nil;
+        return;
     }
-    if (!self.isGravitySimulating) {
-        %orig;
-    }
+    %orig;
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self touchesEnded:touches withEvent:event];
+    if (self.gravityFingerBehavior) {
+        [self.gravityAnimator removeBehavior:self.gravityFingerBehavior];
+        self.gravityFingerBehavior = nil;
+        return;
+    }
+    %orig;
 }
 
 %end
@@ -523,10 +542,7 @@ static void startHardwareShakeDetector(void) {
 %hook SBIconView
 
 - (void)_handleTap:(id)arg1 {
-    if (activeGravityList) {
-        // App is opening! Cleanly restore icons so the home screen is ready when returning
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"GravitationRestoreNotification" object:nil];
-    }
+    [activeGravityList gravitation_restoreImmediately];
     %orig;
 }
 
@@ -535,13 +551,50 @@ static void startHardwareShakeDetector(void) {
 %hook SBIconController
 
 - (void)iconWasTapped:(id)arg1 {
-    if (activeGravityList) {
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"GravitationRestoreNotification" object:nil];
-    }
+    [activeGravityList gravitation_restoreImmediately];
     %orig;
 }
 
 %end
+
+%hook SBHIconManager
+
+- (BOOL)presentSpotlightFromSource:(NSUInteger)source animated:(BOOL)animated completionHandler:(id)completion {
+    [activeGravityList gravitation_restoreImmediately];
+    return %orig;
+}
+
+- (void)setMainDisplayLibraryViewVisible:(BOOL)visible {
+    if (visible) [activeGravityList gravitation_restoreImmediately];
+    %orig;
+}
+
+- (void)setEditing:(BOOL)editing {
+    if (editing) [activeGravityList gravitation_restoreImmediately];
+    %orig;
+}
+
+- (void)folderControllerWillBeginScrolling:(id)controller {
+    [activeGravityList gravitation_restoreImmediately];
+    %orig;
+}
+
+%end
+
+static void preferencesDidChange(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                                 const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        loadPreferences();
+        [activeGravityList gravitation_restoreImmediately];
+    });
+}
+
+static void lockStateDidChange(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                               const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [activeGravityList gravitation_restoreImmediately];
+    });
+}
 
 // #pragma mark - Constructor
 
@@ -551,14 +604,24 @@ static void startHardwareShakeDetector(void) {
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(),
         NULL,
-        (CFNotificationCallback)loadPreferences,
+        preferencesDidChange,
         CFSTR("me.kritanta.gravitationprefs/Prefs"),
         NULL,
         CFNotificationSuspensionBehaviorDeliverImmediately
     );
 
-    // Initialize the hardware shake detector
-    startHardwareShakeDetector();
+    CFNotificationCenterAddObserver(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        NULL,
+        lockStateDidChange,
+        CFSTR("com.apple.springboard.lockstate"),
+        NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately
+    );
 
-    NSLog(@"[Gravitation] Loaded successfully for Dopamine RootHide (iOS 16.2)");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        startHardwareShakeDetector();
+    });
+
+    NSLog(@"[Gravitation] Loaded");
 }
