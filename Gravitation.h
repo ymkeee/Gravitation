@@ -30,11 +30,12 @@
 @interface SBHWidgetContainerView : UIView
 @end
 
+typedef void (^GRVScrollRestoration)(void);
+
 @interface SBIconListView : UIView <UICollisionBehaviorDelegate>
 @property (nonatomic, copy, readonly) NSArray *icons;
 @property (nonatomic, strong, readonly) SBIconListModel *model;
 - (void)layoutIconsNow;
-- (void)setPageScrollingEnabled:(BOOL)enabled;
 
 // Gravitation Properties
 @property (nonatomic, assign) BOOL isGravitySimulating;
@@ -48,8 +49,12 @@
 
 - (void)startGravitySimulation;
 - (void)stopGravitySimulation;
-- (void)gravitation_handleToggleNotification;
-- (void)gravitation_handleRestoreNotification;
+@property (nonatomic, strong) UIViewPropertyAnimator *gravityReturnAnimator;
+@property (nonatomic, copy) GRVScrollRestoration gravitation_restoreScrolling;
+- (void)gravitation_stopPhysics;
+- (void)gravitation_restoreGeometry;
+- (void)gravitation_finishRestoring;
+- (void)gravitation_restoreImmediately;
 @end
 
 @interface SBFolderController : NSObject
@@ -61,7 +66,20 @@
 @interface SBRootFolderController : SBFolderController
 @end
 
+@interface SBHIconManager : NSObject
+@property (nonatomic, readonly) SBIconListView *currentRootIconList;
+@property (nonatomic, readonly) SBIconListView *dockListView;
+@property (nonatomic, readonly) SBFolderController *openedFolderController;
+@property (nonatomic, readonly) BOOL isShowingSpotlightOrLeadingCustomView;
+@property (nonatomic, readonly) BOOL isLibraryViewControllerVisible;
+@property (nonatomic, readonly) BOOL isMainDisplayLibraryViewVisible;
+@property (nonatomic, readonly) BOOL isOverlayTodayOrLibraryViewVisible;
+@property (nonatomic, readonly) BOOL isEditing;
+@end
+
 @interface SBIconController : NSObject
+@property (nonatomic, readonly) SBHIconManager *iconManager;
+@property (nonatomic, readonly) SBIconListView *currentRootIconList;
 + (instancetype)sharedInstance;
 @property (nonatomic, readonly) SBRootFolderController *rootFolderController;
 @property (nonatomic, readonly) SBFolderController *openedFolderController;
